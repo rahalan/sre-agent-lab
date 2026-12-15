@@ -118,6 +118,23 @@ echo ""
 # ── Step 0: Build & deploy Grubify via ACR (cloud-side, no local clone needed) ─
 GRUBIFY_REPO="https://github.com/${GITHUB_REPO}.git"
 
+# Build in ACR without streaming logs (streaming is flaky on Windows terminals), retrying once.
+acr_build() {
+  local image="$1" file="$2" context="$3" attempt rc=0
+  for attempt in 1 2; do
+    az acr build \
+      --registry "$ACR_NAME" \
+      --image "$image" \
+      --file "$file" \
+      "$context" \
+      --no-logs \
+      --output none && return 0
+    rc=$?
+    echo "   ⚠️  ACR build of ${image} failed (exit ${rc}, attempt ${attempt}/2)" >&2
+  done
+  return "$rc"
+}
+
 if [ -n "$SKIP_BUILD" ]; then
   echo "🐳 Step 0/5: ⏭️  Skipped (--skip-build or --retry)"
 else
@@ -149,20 +166,12 @@ else
   echo "   Building API image from GitHub repo (this takes ~1-2 min)..."
   if [ -d "$PROJECT_DIR/src/grubify/GrubifyApi" ]; then
     # Use local source if submodule is cloned
-    az acr build \
-      --registry "$ACR_NAME" \
-      --image "grubify-api:latest" \
-      --file "$PROJECT_DIR/src/grubify/GrubifyApi/Dockerfile" \
-      "$PROJECT_DIR/src/grubify/GrubifyApi" \
-      --output none || { echo "❌ API image build failed; stopping before deployment." >&2; exit 1; }
+    acr_build "grubify-api:latest" "$PROJECT_DIR/src/grubify/GrubifyApi/Dockerfile" "$PROJECT_DIR/src/grubify/GrubifyApi" \
+      || { echo "❌ API image build failed; stopping before deployment." >&2; exit 1; }
   else
     # Build directly from GitHub — no local clone needed
-    az acr build \
-      --registry "$ACR_NAME" \
-      --image "grubify-api:latest" \
-      --file "Dockerfile" \
-      "${GRUBIFY_REPO}#main:GrubifyApi" \
-      --output none || { echo "❌ API image build failed; stopping before deployment." >&2; exit 1; }
+    acr_build "grubify-api:latest" "Dockerfile" "${GRUBIFY_REPO}#main:GrubifyApi" \
+      || { echo "❌ API image build failed; stopping before deployment." >&2; exit 1; }
   fi
 
   echo "   ✅ Built: ${IMAGE_TAG}"
@@ -198,19 +207,11 @@ else
   echo "   Building frontend image (this takes ~2-3 min)..."
   FRONTEND_IMAGE="${ACR_LOGIN_SERVER}/grubify-frontend:latest"
   if [ -d "$PROJECT_DIR/src/grubify/grubify-frontend" ]; then
-    az acr build \
-      --registry "$ACR_NAME" \
-      --image "grubify-frontend:latest" \
-      --file "$PROJECT_DIR/src/grubify/grubify-frontend/Dockerfile" \
-      "$PROJECT_DIR/src/grubify/grubify-frontend" \
-      --output none || { echo "❌ Frontend image build failed; stopping before deployment." >&2; exit 1; }
+    acr_build "grubify-frontend:latest" "$PROJECT_DIR/src/grubify/grubify-frontend/Dockerfile" "$PROJECT_DIR/src/grubify/grubify-frontend" \
+      || { echo "❌ Frontend image build failed; stopping before deployment." >&2; exit 1; }
   else
-    az acr build \
-      --registry "$ACR_NAME" \
-      --image "grubify-frontend:latest" \
-      --file "Dockerfile" \
-      "${GRUBIFY_REPO}#main:grubify-frontend" \
-      --output none || { echo "❌ Frontend image build failed; stopping before deployment." >&2; exit 1; }
+    acr_build "grubify-frontend:latest" "Dockerfile" "${GRUBIFY_REPO}#main:grubify-frontend" \
+      || { echo "❌ Frontend image build failed; stopping before deployment." >&2; exit 1; }
   fi
 
   echo "   ✅ Frontend built"
