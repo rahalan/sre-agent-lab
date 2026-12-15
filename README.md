@@ -282,6 +282,7 @@ azd down --purge
 | `roleAssignments/write` denied | Need Owner role on subscription. Check: `az role assignment list --assignee $(az ad signed-in-user show --query id -o tsv)` |
 | `Microsoft.App not registered` | Run: `az provider register -n Microsoft.App --wait` |
 | Grubify shows default page after deploy | Run manual deploy commands (see Post-Deployment section above) |
+| Image is `/grubify-api:latest` or ACR login server cannot be resolved | The registry hostname is missing, not necessarily its credentials. The script uses `AZURE_CONTAINER_REGISTRY_ENDPOINT` from azd, with a resource-group-scoped `az acr show` fallback, and stops if resolution fails. Check the endpoint with `azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT`, then rerun `bash scripts/post-provision.sh` (do not use `--retry`, which skips deployment). |
 | Post-provision 405 on response plan | Wait 30s and run: `./scripts/post-provision.sh --retry` |
 
 ## Regions

@@ -113,7 +113,20 @@ if [ -n "$SKIP_BUILD" ]; then
   echo "🐳 Step 0/5: ⏭️  Skipped (--skip-build or --retry)"
 elif [ -n "$ACR_NAME" ]; then
   echo "🐳 Step 0/5: Building Grubify container images in ACR..."
-  ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv 2>/dev/null)
+  ACR_LOGIN_SERVER=$(azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT 2>/dev/null | tr -d '\r') || ACR_LOGIN_SERVER=""
+  if [ -z "$ACR_LOGIN_SERVER" ]; then
+    if ! ACR_LOGIN_SERVER=$(az acr show \
+      --name "$ACR_NAME" \
+      --resource-group "$RESOURCE_GROUP" \
+      --query loginServer -o tsv | tr -d '\r'); then
+      echo "❌ ERROR: Could not resolve the ACR login server for '$ACR_NAME' in '$RESOURCE_GROUP'. Check the Azure CLI error above." >&2
+      exit 1
+    fi
+  fi
+  if [[ ! "$ACR_LOGIN_SERVER" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9-]+$ ]]; then
+    echo "❌ ERROR: Invalid ACR login server: '$ACR_LOGIN_SERVER'. Check AZURE_CONTAINER_REGISTRY_ENDPOINT and the registry configuration." >&2
+    exit 1
+  fi
   IMAGE_TAG="${ACR_LOGIN_SERVER}/grubify-api:latest"
 
   # Build from remote GitHub repo — no local clone needed
