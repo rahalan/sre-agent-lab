@@ -10,12 +10,16 @@
 # =============================================================================
 set -uo pipefail
 
-# Windows compatibility: python3 may be 'python' on Windows
-if command -v python3 &>/dev/null; then
-  PYTHON=python3
-elif command -v python &>/dev/null; then
-  PYTHON=python
-else
+# Windows compatibility: python3 may be a non-functional Microsoft Store stub,
+# so pick the first interpreter that actually runs.
+PYTHON=""
+for candidate in python3 python; do
+  if command -v "$candidate" &>/dev/null && "$candidate" -c 'import sys' &>/dev/null; then
+    PYTHON="$candidate"
+    break
+  fi
+done
+if [ -z "$PYTHON" ]; then
   echo "❌ ERROR: Python not found. Install Python 3."
   echo "   Windows: winget install Python.Python.3.12"
   echo "   Then disable App execution aliases for python.exe in Settings."
@@ -92,8 +96,13 @@ GITHUB_USER=$(azd env get-value GITHUB_USER 2>/dev/null || echo "")
 if echo "$GITHUB_USER" | grep -q "ERROR\|not found"; then
   GITHUB_USER=""
 fi
-# Build the repo name from username (defaults to dm-chelupati if not set)
+# Repo to register: GITHUB_USER/grubify if set, otherwise the repo behind the src/grubify
+# submodule (your fork), otherwise the upstream default.
 export GITHUB_REPO="${GITHUB_USER:+${GITHUB_USER}/grubify}"
+if [ -z "$GITHUB_REPO" ]; then
+  SUBMODULE_URL=$(git config -f "$PROJECT_DIR/.gitmodules" --get submodule.src/grubify.url 2>/dev/null | tr -d '\r')
+  GITHUB_REPO=$(echo "$SUBMODULE_URL" | sed -nE 's#^(https://github.com/|git@github.com:)([^/]+/[^/]+)$#\2#p' | sed -E 's#\.git$##')
+fi
 GITHUB_REPO="${GITHUB_REPO:-dm-chelupati/grubify}"
 export GITHUB_REPO
 
@@ -107,11 +116,18 @@ echo "📦 RG:    ${RESOURCE_GROUP}"
 echo ""
 
 # ── Step 0: Build & deploy Grubify via ACR (cloud-side, no local clone needed) ─
-GRUBIFY_REPO="https://github.com/dm-chelupati/grubify.git"
+GRUBIFY_REPO="https://github.com/${GITHUB_REPO}.git"
 
 if [ -n "$SKIP_BUILD" ]; then
   echo "🐳 Step 0/5: ⏭️  Skipped (--skip-build or --retry)"
-elif [ -n "$ACR_NAME" ]; then
+else
+  if [ -z "$ACR_NAME" ]; then
+    ACR_NAME=$(az acr list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv | tr -d '\r') || ACR_NAME=""
+  fi
+  if [ -z "$ACR_NAME" ] || [ "$ACR_NAME" = "None" ]; then
+    echo "❌ ERROR: Could not determine the container registry (AZURE_CONTAINER_REGISTRY_NAME is empty and none was found in '$RESOURCE_GROUP')." >&2
+    exit 1
+  fi
   echo "🐳 Step 0/5: Building Grubify container images in ACR..."
   ACR_LOGIN_SERVER=$(azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT 2>/dev/null | tr -d '\r') || ACR_LOGIN_SERVER=""
   if [ -z "$ACR_LOGIN_SERVER" ]; then
@@ -234,8 +250,6 @@ elif [ -n "$ACR_NAME" ]; then
       --output none 2>/dev/null
     echo "   ✅ CORS configured"
   fi
-else
-  echo "   ⏭️  Skipped (ACR or source not found — using placeholder image)"
 fi
 echo ""
 
@@ -264,7 +278,10 @@ create_subagent() {
   token=$(get_token)
 
   # Convert YAML spec to API JSON using helper script
-  $PYTHON "$SCRIPT_DIR/yaml-to-api-json.py" "$yaml_file" "${TEMP_DIR}/${agent_name}-body.json" > /dev/null 2>&1
+  if ! $PYTHON "$SCRIPT_DIR/yaml-to-api-json.py" "$yaml_file" "${TEMP_DIR}/${agent_name}-body.json" > /dev/null; then
+    echo "   ⚠️  ${agent_name}: failed to convert ${yaml_file} to API JSON"
+    return 1
+  fi
 
   local http_code
   http_code=$(curl -s -o ${TEMP_DIR}/${agent_name}-resp.txt -w "%{http_code}" \
