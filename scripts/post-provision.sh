@@ -30,6 +30,11 @@ fi
 TEMP_DIR="${TMPDIR:-${TEMP:-/tmp}}"
 # On Windows Git Bash, TEMP may have backslashes — convert to forward slashes
 TEMP_DIR="${TEMP_DIR//\\//}"
+# Under Git Bash/MSYS2 a path like /tmp is not understood by Windows-native python or curl;
+# use the mixed form (C:/...) that bash and native programs both accept.
+if command -v cygpath &>/dev/null; then
+  TEMP_DIR="$(cygpath -m "$TEMP_DIR")"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -329,23 +334,27 @@ check_connector_exists() {
 echo "📚 Step 1/5: Uploading knowledge base..."
 TOKEN=$(get_token)
 
-# Build curl args array dynamically from knowledge-base/ directory
-CURL_ARGS=(-s -o /dev/null -w "%{http_code}" \
-  -X POST "${AGENT_ENDPOINT}/api/v1/AgentMemory/upload" \
-  -H "Authorization: Bearer ${TOKEN}" \
-  -F "triggerIndexing=true")
+# Upload one file per request; a single multi-file curl invocation failed with
+# "Bad address" under MSYS2.
 KB_NAMES=""
+KB_FAILED=""
 for f in ./knowledge-base/*.md; do
-  CURL_ARGS+=(-F "files=@${f};type=text/plain")
-  KB_NAMES="${KB_NAMES} $(basename "$f")"
+  HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+    -X POST "${AGENT_ENDPOINT}/api/v1/AgentMemory/upload" \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -F "triggerIndexing=true" \
+    -F "files=@${f};type=text/plain")
+  if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
+    KB_NAMES="${KB_NAMES} $(basename "$f")"
+  else
+    KB_FAILED="${KB_FAILED} $(basename "$f") (HTTP ${HTTP_CODE})"
+  fi
 done
 
-HTTP_CODE=$(curl "${CURL_ARGS[@]}")
-
-if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
+if [ -z "$KB_FAILED" ]; then
   echo "   ✅ Uploaded:${KB_NAMES}"
 else
-  echo "   ⚠️  Upload returned HTTP ${HTTP_CODE}"
+  echo "   ⚠️  Upload failed for:${KB_FAILED}"
 fi
 echo ""
 
@@ -423,8 +432,10 @@ RESULT=$(curl -s -o /dev/null -w "%{http_code}" \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"name":"github","type":"AgentConnector","properties":{"dataConnectorType":"GitHubOAuth","dataSource":"github-oauth"}}')
+GITHUB_CONNECTOR_OK=""
 if [ "$RESULT" = "200" ] || [ "$RESULT" = "201" ]; then
   echo "   ✅ GitHub OAuth connector created"
+  GITHUB_CONNECTOR_OK="true"
 else
   echo "   ⚠️  GitHub connector returned HTTP ${RESULT}"
 fi
@@ -441,13 +452,19 @@ except: print('')
 " 2>/dev/null)
 
 # Create GitHub OAuth connector via ARM (needed for OAuth flow to fully work)
-echo "   Creating GitHub OAuth connector via ARM..."
-TOKEN=$(get_token)
-ARM_RESULT=$(az rest --method PUT \
-  --url "https://management.azure.com${AGENT_RESOURCE_ID}/DataConnectors/github?api-version=${API_VERSION}" \
-  --body '{"properties":{"dataConnectorType":"GitHubOAuth","dataSource":"github-oauth"}}' \
-  -o none 2>&1 || true)
-echo "   ✅ GitHub OAuth connector (ARM)"
+if [ -z "$GITHUB_CONNECTOR_OK" ]; then
+  echo "   Creating GitHub OAuth connector via ARM..."
+  TOKEN=$(get_token)
+  if ARM_RESULT=$(az rest --method PUT \
+    --url "https://management.azure.com${AGENT_RESOURCE_ID}/DataConnectors/github?api-version=${API_VERSION}" \
+    --body '{"properties":{"dataConnectorType":"GitHubOAuth","dataSource":"github-oauth"}}' \
+    -o none 2>&1); then
+    echo "   ✅ GitHub OAuth connector (ARM)"
+    GITHUB_CONNECTOR_OK="true"
+  else
+    echo "   ⚠️  GitHub OAuth connector (ARM) failed: ${ARM_RESULT}"
+  fi
+fi
 
 # Add code repo with authConnectorName linking to the GitHub OAuth connector
 echo "   Adding ${GITHUB_REPO} code repository..."
@@ -511,7 +528,12 @@ else
 fi
 
 echo ""
-echo "   GitHub integration: ✅ Configured"
+if [ -n "$GITHUB_CONNECTOR_OK" ]; then
+  echo "   GitHub integration: ✅ Configured"
+else
+  echo "   GitHub integration: ⚠️  Partially configured — the GitHub connector could not be created by the API."
+  echo "   Add it manually at https://sre.azure.com → Builder → Connectors → GitHub, then authorize."
+fi
 
 if [ -n "$OAUTH_URL" ]; then
   echo ""
